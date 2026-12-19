@@ -45,6 +45,7 @@
 #include "muse_settings.h"
 #include "muse_motion.h"
 #include "muse_state.h"
+#include "muse_tts_unreal.h"
 #include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
 #include "muse_wdt.h"
@@ -1219,6 +1220,15 @@ static void go_idle(const char *caption);
  * still going up in this turn, so a call asked for stops the reply only once
  * the note is with Muse (a press stops it at once, as always).
  */
+/* A talk press interrupts the spoken reply (muse_tts_unreal.h). */
+static bool s_tts_press;
+static bool tts_interrupted(void)
+{
+    voice_fed();   /* polled between pieces while the TTS speaks inline */
+    if (got_event(MUSE_PTT_DOWN)) s_tts_press = true;
+    return s_tts_press;
+}
+
 static bool chat_reply(bool *delivered, const char *opening, bool note)
 {
     (void)note;   /* (read only with live calls) */
@@ -1233,6 +1243,8 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
     MUSE_CAPTION_BSS static char page[MUSE_CAPTION_MAX];
     char incomplete[sizeof(text)] = "";   /* DONE's reason a reply was cut short (#115) */
     bool done = false, speaking = false, replied = false;
+    bool tts_spoken = false;   /* spoken early, at the settle (below) */
+    int64_t tts_check_us = 0;   /* next early-trigger check (throttled) */
     size_t played = 0;
     int progress_message = -1;
     int progress_logged = -1;
@@ -1292,6 +1304,39 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
             default:
                 break;
             }
+        }
+        /* Spoken reply, early (19 Dec 2026): once the reply text has
+         * been quiet for the settle that ends the turn, speak it
+         * without waiting for the caption to scroll through at
+         * reading pace and for DONE. Same finality heuristic as DONE,
+         * so no new partial-reply risk; the text is handed out once,
+         * so the DONE path below never speaks it again. Blocking
+         * here pauses the caption scroll, not the subscription: rows
+         * queue in the backend while the voice plays. */
+        if (!tts_spoken && !played && !done && replied && muse_tts_unreal_configured() &&
+            esp_timer_get_time() >= tts_check_us) {
+            tts_check_us = esp_timer_get_time() + 250000;
+            char *early_text = malloc(1024);
+            if (early_text && muse_chat_turn_reply_settled(early_text, 1024)) {
+                ESP_LOGI(TAG, "tts early trigger: text_len=%u", (unsigned)strlen(early_text));
+                muse_state_set_mode(MUSE_MODE_SPEAKING);
+                s_tts_press = false;
+                if (muse_tts_unreal_speak(early_text, tts_interrupted)) {
+                    played = 1;
+                }
+                tts_spoken = true;
+                free(early_text);
+                if (s_tts_press) {
+                    atomic_store(&s_reply_waiting, false);
+                    muse_chat_turn_cancel();
+                    muse_state_set_progress(0);
+                    muse_state_set_level(0);
+                    muse_wakeword_set_playback(false);
+                    return true;
+                }
+                continue;
+            }
+            free(early_text);
         }
         if (got_event(MUSE_PTT_DOWN)) {
             ESP_LOGI(TAG, "reply interrupted");
@@ -1365,6 +1410,46 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
             muse_state_set_caption("%s", page);
         }
     }
+    /* Turn-peak diagnosis (19 Dec 2026): heap at reply arrival, before
+     * the spoken-reply synthesis asks for its task stack and TLS. */
+    ESP_LOGI(TAG, "reply arrived: heap=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    /* Capture the reply text and log the trigger decision on every
+     * completed turn, spoken or not: the first hardware run failed
+     * silently here (the Link accessor keyed off a phase pump() had
+     * already left), and this line says which condition held. Length
+     * only, never the text. Heap, not static: TTS holds no internal RAM
+     * at rest, where provisioning needs every block it can get. */
+    bool tts_configured = muse_tts_unreal_configured();
+    char *reply_text = malloc(1024);
+    size_t reply_len = 0;
+    if (reply_text && muse_chat_turn_reply_text(reply_text, 1024)) {
+        reply_len = strlen(reply_text);
+    }
+    ESP_LOGI(TAG, "tts trigger: played=%u incomplete=%d configured=%d text_len=%u",
+             (unsigned)played, incomplete[0] != '\0', tts_configured,
+             (unsigned)reply_len);
+    if (!tts_spoken && !played && !incomplete[0] && tts_configured && reply_len) {
+        /* No-PSRAM boards get text only: speak it with the owner's TTS
+         * service (muse_tts_unreal.h). Recording is over, so the speaker
+         * has the shared pin to itself. A press interrupts, as always. */
+        muse_state_set_mode(MUSE_MODE_SPEAKING);
+        s_tts_press = false;
+        if (muse_tts_unreal_speak(reply_text, tts_interrupted)) {
+            played = 1;   /* heard: skip the silent text hold below */
+        }
+        if (s_tts_press) {
+            free(reply_text);
+            atomic_store(&s_reply_waiting, false);
+            muse_chat_turn_cancel();
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            muse_wakeword_set_playback(false);
+            return true;
+        }
+    }
+    free(reply_text);
     if (played) {
         muse_audio_write_end();   /* the speech chain's last 2 ms (a board with one; muse_audio.h) */
     }
@@ -3372,7 +3457,22 @@ esp_err_t muse_voice_start(QueueHandle_t queue)
     }
     /* Stack in PSRAM if there is any (this task never writes flash) to spare internal RAM for Wi-Fi/BLE;
      * a musegadgets BLE build with Opus adds its encoder's (mg_voice.h). */
-    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", 6144 + MG_VOICE_ENCODER_STACK, NULL, 6, &s_voice_task,
+#if CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11 && CONFIG_MUSE_TTS_UNREAL
+    /* The spoken-reply prototype runs its TLS client inline on this
+     * task (muse_tts_unreal.c): a dedicated task's stack split the
+     * contiguous heap the handshake needed (largest 13.3K -> 7.7K,
+     * 19 Dec 2026). Extra stack here, allocated at boot while the heap
+     * is whole, instead of 6 KB carved out beside the open session:
+     * speak_chunk's frame is 896 bytes and the whole dedicated-task
+     * version used 2764, so +1.5 KB over the voice task's own headroom
+     * is the compromise that gives 512 bytes back to the upload peak
+     * (the +2 KB version dropped consecutive notes on an 8365-byte TLS
+     * record alloc). The high-water mark is logged at synthesis end. */
+#define MG_TTS_VOICE_STACK 1536
+#else
+#define MG_TTS_VOICE_STACK 0
+#endif
+    if (xTaskCreatePinnedToCoreWithCaps(voice_task, "muse_voice", 6144 + MG_VOICE_ENCODER_STACK + MG_TTS_VOICE_STACK, NULL, 6, &s_voice_task,
                                         MUSE_AUDIO_CORE, MUSE_BIG_CAPS) != pdPASS) {
         /* Without the task nothing would ever rest the codecs, which
          * muse_audio_init() left open: on the Watcher that's ~33 mA. */

@@ -5340,6 +5340,22 @@ struct selftest_t {
     size_t n;
 };
 
+/* The voice session speaks replies itself (start_tts); the whole-text
+ * accessor is for the Link backend's TTS prototype. */
+extern "C" bool muse_chat_turn_reply_settled(char *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return false;   /* this session speaks its replies itself */
+}
+
+extern "C" bool muse_chat_turn_reply_text(char *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return false;
+}
+
 /* minimp3 wants ~16 KB of stack, more than the voice task has. */
 extern "C" size_t muse_chat_mp3_selftest(int16_t **pcm_out)
 {

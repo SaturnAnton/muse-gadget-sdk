@@ -720,7 +720,15 @@ static const char *const MODE_NAMES[MUSE_MODE_COUNT] = {
  * each with its own open decoder, so each one takes its own strip: with one
  * shared strip, a tile blended rows the other had just scaled into it.
  */
+#if CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11
+/* Quarter-height strips on the v1.1 (19 Dec 2026): the strip buffer
+ * is permanent internal RAM (~2.9 KB at 90 px wide); quartering it
+ * returns ~2.2 KB to the heap the TLS record allocation fragments
+ * against, at the cost of extra redraw passes per frame. */
+#define STRIP_ROWS 4
+#else
 #define STRIP_ROWS 16
+#endif
 #define STRIPS LV_DRAW_SW_DRAW_UNIT_CNT
 
 #define DIRTY_RECTS_MAX 8       /* with the meter and labels, well inside LVGL's 32 areas */

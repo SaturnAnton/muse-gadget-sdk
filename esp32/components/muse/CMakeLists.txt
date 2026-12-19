@@ -46,6 +46,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_pmu.c"
         "muse_input.c"
         "muse_voice.c"
+        "muse_tts_unreal.c"      # spoken replies without PSRAM (stubs unless CONFIG_MUSE_TTS_UNREAL)
         "muse_adpcm.c"
         "muse_settings.c"
         "muse_text.c"

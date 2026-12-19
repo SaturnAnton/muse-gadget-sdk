@@ -844,6 +844,37 @@ menu "Muse"
             them. Needs PSRAM. Without it, voice notes go over Home Link's own
             session to its paired VM and replies are shown as text.
 
+    config MUSE_TTS_UNREAL
+        bool "Speak replies with Unreal Speech (no-PSRAM boards)"
+        depends on MUSE_ENABLED && !MUSE_VOICE_SESSION
+        default y if MUSE_BOARD_M5STACK_CARDPUTER_V11
+        default n
+        help
+            On boards without PSRAM, replies arrive as text over Home
+            Link's session. With this on and an API key below, the reply
+            text is also sent to Unreal Speech (unrealspeech.com, free
+            plan: 250k characters a month) and the PCM audio it streams
+            back is played on the speaker, in short spans so a large TLS
+            record cannot cut the reply on a board without PSRAM. Without
+            a key, or when the service can't be reached, replies stay
+            text as before.
+
+    config MUSE_TTS_UNREAL_API_KEY
+        string "Unreal Speech API key"
+        depends on MUSE_TTS_UNREAL
+        default ""
+        help
+            Your personal key from unrealspeech.com. Put it only in your
+            local build's sdkconfig, like the SDK token: never commit it.
+
+    config MUSE_TTS_UNREAL_VOICE
+        string "Unreal Speech voice"
+        depends on MUSE_TTS_UNREAL
+        default "Luca"
+        help
+            VoiceId for /stream. Italian voices: Giulia (female), Luca
+            (male). See docs.v8.unrealspeech.com for the full list.
+
     config MUSE_DICTATION_FIELD
         bool "Dictation into a text field"
         depends on MUSE_VOICE_SESSION

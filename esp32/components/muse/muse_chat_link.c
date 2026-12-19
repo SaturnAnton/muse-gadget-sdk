@@ -32,6 +32,7 @@
 #include <strings.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -49,7 +50,21 @@
 static const char *TAG = "muse_chat_link";
 
 #define MIC_RATE 16000
+#if CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11
+/* Quarter-size chunks on the v1.1 (19 Dec 2026): during a turn the
+ * stage, chunk and queue copies sit beside the session's kept buffers
+ * while mbedTLS dynamically allocates each inbound record (an
+ * 8365-byte alloc failed mid-turn and dropped the session: "LOST
+ * CONNECTION TO MUSE"; with the TTS prototype's extra voice stack it
+ * failed on consecutive notes at largest=11264). 384 PCM bytes per
+ * 512-byte base64 chunk (12 ms) quarters the turn's own footprint and
+ * the TLS transmit records, leaving a larger contiguous block for the
+ * inbound record. The session queue cap shrinks with it
+ * (noise_control.cpp), so the queued copies shrink too. */
+#define STAGE_BYTES 384
+#else
 #define STAGE_BYTES 1536                /* PCM per body chunk: 2 KB of base64, 48 ms */
+#endif
 #define CHUNK_BYTES (STAGE_BYTES / 3 * 4)
 #define ACK_MAX 2048
 #define ROW_MAX 12288                   /* maximum subscription line gathered across frames */
@@ -213,6 +228,9 @@ static struct {
     unsigned seen_count;
     int64_t t_end, t_reply, t_show;
     bool heard, replied;
+    bool reply_complete;                /* DONE emitted: text held for the TTS trigger, consumed once */
+    size_t min_largest;                 /* smallest contiguous block sampled while uploading */
+    bool tts_taken;                     /* reply text already handed to the TTS prototype */
     bool after_note;
     char error[EV_TEXT];                /* why the turn failed, repeated at the release */
     char text[TEXT_MAX];
@@ -975,7 +993,25 @@ static bool send_stage(bool last)
         n += sizeof(MUSE_CHAT_NOTE_TAIL) - 1;
     }
     s_turn.stage_len = 0;
-    return muse_link_req_send(s_stream[RX_NOTE], s_turn.chunk, n, last, SEND_WAIT_MS);
+    /* Upload-peak diagnosis (19 Dec 2026): sample the contiguous block
+     * the inbound TLS record must fit into, with the queued copies
+     * already held; the minimum is logged at the end of the upload. */
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (!s_turn.min_largest || largest < s_turn.min_largest) {
+        s_turn.min_largest = largest;
+    }
+    bool sent = muse_link_req_send(s_stream[RX_NOTE], s_turn.chunk, n, last, SEND_WAIT_MS);
+    if (!sent) {
+        /* Diagnosis (19 Dec 2026): CAN'T KEEP UP means the session queue
+         * (4 KB on no-PSRAM boards) stayed full past SEND_WAIT_MS, or the
+         * chunk copy could not be allocated. Heap here separates the two:
+         * a healthy largest block points at the session/Wi-Fi drain. */
+        ESP_LOGW(TAG, "send_stage failed: last=%d bytes=%u heap=%u largest=%u",
+                 (int)last, (unsigned)n,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
+    return sent;
 }
 
 /* ---- The reply ---- */
@@ -1273,7 +1309,8 @@ static void pump(void)
     }
     if (s_turn.replied) {
         if (scroll(now) && now - s_turn.t_reply > SETTLE_US) {
-            end_turn();
+            end_turn();   /* phase -> T_IDLE before DONE: the accessor keys off reply_complete, not phase */
+            s_turn.reply_complete = true;
             emit(MUSE_CHAT_EV_DONE, NULL);
         }
     } else if (now - s_turn.t_end > REPLY_TIMEOUT_US) {
@@ -1387,6 +1424,11 @@ void muse_chat_turn_begin(void)
     muse_chat_wav_header(s_turn.stage, MIC_RATE);
     s_turn.stage_len = MUSE_CHAT_WAV_HEADER;
     s_turn.phase = T_TALKING;
+    /* Turn-peak diagnosis (19 Dec 2026): the largest block here is what
+     * mbedTLS's per-record dynamic allocation has to fit into. */
+    ESP_LOGI(TAG, "turn begin: heap=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }
 
 void muse_chat_turn_audio(const int16_t *pcm, size_t frames)
@@ -1416,9 +1458,39 @@ void muse_chat_turn_end(void)
         return;
     }
     /* Subscribe only after recording: keep inbound reply traffic out of the
-     * real-time audio upload. Queue it before the note's final body chunk. */
-    if (!request(RX_SUB, "POST", "/chat/subscribe", true, false)
-        || !muse_link_req_send(s_stream[RX_SUB], "{}", 2, true, SEND_WAIT_MS)) {
+     * real-time audio upload. Queue it before the note's final body chunk.
+     * On the v1.1 the open is retried for up to a second: its 512-byte
+     * note chunks can fill every slot of the session's request queue, and
+     * the open is queued with no wait, so a healthy session refused it on
+     * the spot ("CAN'T SUBSCRIBE TO MUSE" ~3 ms after PTT up, 19 Dec
+     * 2026). The queue drains a chunk per session loop turn, so a short
+     * wait is enough; the note's final chunk still goes after it. */
+    bool subscribed = false;
+#if CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11
+    for (int attempt = 0; attempt < 20 && !subscribed; attempt++) {
+        if (attempt) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        subscribed = request(RX_SUB, "POST", "/chat/subscribe", true, false)
+            && muse_link_req_send(s_stream[RX_SUB], "{}", 2, true, SEND_WAIT_MS);
+        if (!subscribed && s_stream[RX_SUB]) {
+            drop(RX_SUB);   /* opened but the body would not queue: no half subscription */
+        }
+        if (subscribed && attempt) {
+            ESP_LOGI(TAG, "subscribe queued after %d retries: heap=%u largest=%u", attempt,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        }
+    }
+#else
+    subscribed = request(RX_SUB, "POST", "/chat/subscribe", true, false)
+        && muse_link_req_send(s_stream[RX_SUB], "{}", 2, true, SEND_WAIT_MS);
+#endif
+    if (!subscribed) {
+        ESP_LOGW(TAG, "subscribe failed: stream=%lld heap=%u largest=%u",
+                 (long long)s_stream[RX_SUB],
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         fail("CAN'T SUBSCRIBE TO MUSE");
         return;
     }
@@ -1426,6 +1498,10 @@ void muse_chat_turn_end(void)
         fail("CAN'T KEEP UP");
         return;
     }
+    ESP_LOGI(TAG, "upload end: heap=%u largest=%u min_largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)s_turn.min_largest);
     free(s_turn.stage);
     free(s_turn.chunk);
     s_turn.stage = NULL;
@@ -1437,6 +1513,7 @@ void muse_chat_turn_end(void)
 void muse_chat_turn_cancel(void)
 {
     end_turn();
+    s_turn.reply_complete = false;   /* a cancelled turn's text is never spoken */
     xQueueReset(s_events);
 }
 
@@ -1476,6 +1553,42 @@ float muse_turn_progress(size_t played, int *message)
     (void)played;
     if (message) *message = -1;
     return 0;
+}
+
+/* The whole reply text for the TTS prototype, once the turn is complete.
+ * pump() runs end_turn() (phase T_IDLE) before emitting DONE, so this
+ * cannot key off T_REPLY: it keys off reply_complete, set at DONE and
+ * consumed here so a stale reply is never handed out twice. The next
+ * turn's memset clears it in any case. */
+bool muse_chat_turn_reply_text(char *out, size_t cap)
+{
+    if (!cap || s_turn.tts_taken || !s_turn.reply_complete || !s_turn.replied || !s_turn.text[0]) {
+        return false;
+    }
+    strlcpy(out, s_turn.text, cap);
+    s_turn.reply_complete = false;
+    s_turn.tts_taken = true;
+    return true;
+}
+
+/* The same text, earlier: once it has been quiet for SETTLE_US, the
+ * same finality heuristic pump() uses to end the turn, but without
+ * waiting for scroll() to show it all at READ_CHARS_PER_S (a 200-char
+ * reply would hold the voice back ~14 s for the caption's sake).
+ * There is no explicit turn-complete signal on the subscription, so
+ * starting before the settle would risk speaking a partial reply a
+ * later message or correction replaces; at the settle the risk is
+ * exactly the one DONE already accepts. Handed out once, across both
+ * accessors, so it is never spoken twice. */
+bool muse_chat_turn_reply_settled(char *out, size_t cap)
+{
+    if (!cap || s_turn.tts_taken || s_turn.phase != T_REPLY || !s_turn.replied ||
+        !s_turn.text[0] || esp_timer_get_time() - s_turn.t_reply <= SETTLE_US) {
+        return false;
+    }
+    strlcpy(out, s_turn.text, cap);
+    s_turn.tts_taken = true;
+    return true;
 }
 
 size_t muse_chat_turn_read(int16_t *pcm, size_t frames, int wait_ms)

@@ -1471,7 +1471,18 @@ static bool tunnel_reset_stream(void *vctx) {
 // Stream ids from here up belong to these requests; lower ids are Link's own.
 #define REQ_STREAM_BASE 16
 #define REQ_MAX_STREAMS 3
+#if CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11
+// The v1.1's note chunks are 512 bytes and its queue cap is 3072, so
+// six queued chunks fill every slot of a 6-deep queue: the
+// subscription open at the end of recording (queued with no wait)
+// was refused on the spot, "CAN'T SUBSCRIBE TO MUSE", on a healthy
+// session (19 Dec 2026, ~3 ms after PTT up). Ten slots leave room
+// for the subscription and the cancels beside a full chunk backlog;
+// the byte cap still bounds the copies' RAM.
+#define REQ_QUEUE_LEN   10
+#else
 #define REQ_QUEUE_LEN   6
+#endif
 #define REQ_MAX_HEADERS 6
 // Body bytes queued at once. Without PSRAM a larger backlog leaves no block big
 // enough for mbedTLS's per-write record buffer, and the session drops: on any
@@ -1481,7 +1492,17 @@ static bool tunnel_reset_stream(void *vctx) {
 #else
 #define REQ_LOW_RAM 0
 #endif
+// The Cardputer v1.1 queues less still (19 Dec 2026): with the TTS
+// prototype's extra voice stack, consecutive notes dropped when
+// mbedTLS's dynamic per-record allocation (8365 bytes) found no
+// contiguous block beside the queued copies. 3072 bytes is six of the
+// v1.1's 512-byte note chunks (72 ms of audio); the send wait covers
+// the rest.
+#if CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11
+#define REQ_QUEUE_BYTES 3072
+#else
 #define REQ_QUEUE_BYTES (REQ_LOW_RAM ? 4096 : 16384)
+#endif
 // Largest free block a request send needs: the TLS record plus overhead.
 #define REQ_TLS_BLOCK   (CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN + 512)
 
@@ -5746,6 +5767,9 @@ static int64_t req_open_on(bool gadget_api, const char *verb, const char *path,
                  reinterpret_cast<uint8_t *>(blob), len, cb, ctx, esp_timer_get_time(), false, hdr_cb, gadget_api,
                  bound != 0, live};
     if (!req_put(op, 0, waits)) {   // its counts (bound, waiting) with the put, under its lock
+        ESP_LOGW(TAG, "request %s %s refused: queue %u/%d ops, %d bytes queued, connected=%d",
+                 verb, path, (unsigned)uxQueueMessagesWaiting(s_req_q), REQ_QUEUE_LEN,
+                 (int)s_req_queued_bytes.load(), (int)s_connected);
         free(blob);
         return 0;
     }
